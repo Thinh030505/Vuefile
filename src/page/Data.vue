@@ -77,10 +77,11 @@
 import { ref, onMounted, h } from "vue";
 import { Tag, message, Modal } from "ant-design-vue";
 import { EditOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons-vue";
-import axios from "axios";
+import api from "../services/api";
 import jsPDF from "jspdf";
 import "jspdf-autotable";
-import "@fontsource/roboto"; 
+import moment from "moment-timezone";
+
 
 const userData = ref([]);
 const loading = ref(false);
@@ -90,6 +91,14 @@ const editUser = ref({});
 onMounted(() => {
   fetchUsers();
 });
+
+// ✅ Hàm loại bỏ dấu tiếng Việt
+const removeVietnameseTones = (str) => {
+  if (!str) return str;
+  str = str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  str = str.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+  return str;
+};
 
 // ✅ Lấy danh sách user
 async function fetchUsers() {
@@ -101,32 +110,47 @@ async function fetchUsers() {
       return;
     }
 
-    jsPDF.API.events.push([
-      "addFonts",
-      function () {
-        this.addFileToVFS("Roboto-Regular.ttf", Roboto);
-        this.addFont("Roboto-Regular.ttf", "Roboto", "normal");
-      },
-    ]);
-
-    const res = await axios.get("http://localhost:8080/api/v1/user", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await api.get("/v1/user");
 
     const avatarMap = JSON.parse(localStorage.getItem("user_avatars") || "{}");
+    const localTimeMap = JSON.parse(localStorage.getItem("user_local_times") || "{}");
 
     if (res.data && Array.isArray(res.data.data)) {
-      userData.value = res.data.data.map((user, index) => ({
-        key: user._id || index,
-        id: user._id,
-        fullName: user.fullName || "Không có tên",
-        email: user.email || "Không có email",
-        phone: user.phone || "Không có số",
-        role: user.role || "USER",
-        avatar: avatarMap[user._id] || "",
-        isActive: user.isActive ? "Hoạt động" : "Không hoạt động",
-      }));
+      userData.value = res.data.data.map((user, index) => {
+        const toVietnamTime = (utcDateString) => {
+          if (!utcDateString) return "Không xác định";
+          // ✅ Dùng moment-timezone để tránh double convert
+          return moment(utcDateString).tz("Asia/Ho_Chi_Minh").format("HH:mm:ss DD/MM/YYYY");
+        };
+
+        // ✅ Thêm định dạng giờ Việt Nam và Local String
+        const createdAtLocalStr = toVietnamTime(user.createdAt);
+        const updatedAtLocalStr = toVietnamTime(user.updatedAt);
+        const existing = localTimeMap[user._id] || {};
+        const createdAtLocal = existing.createdAtLocalStr || createdAtLocalStr;
+        const updatedAtLocal = existing.updatedAtLocalStr || updatedAtLocalStr;
+        localTimeMap[user._id] = { createdAtLocalStr: createdAtLocal, updatedAtLocalStr: updatedAtLocal };
+
+        return {
+          key: user._id || index,
+          id: user._id,
+          fullName: user.fullName || "Không có tên",
+          email: user.email || "Không có email",
+          phone: user.phone || "Không có số",
+          role: user.role || "USER",
+          avatar: avatarMap[user._id] || "",
+          isActive: user.isActive ? "Hoạt động" : "Không hoạt động",
+          createdAtVN: createdAtLocal,
+          updatedAtVN: updatedAtLocal,
+
+          // ✅ Hai trường mới hiển thị Local Time (lấy từ localStorage nếu có)
+          createdAtLocalStr: createdAtLocal,
+          updatedAtLocalStr: updatedAtLocal,
+        };
+      });
     }
+
+    localStorage.setItem("user_local_times", JSON.stringify(localTimeMap));
   } catch (error) {
     console.error("❌ Lỗi khi lấy danh sách user:", error);
     message.error("Không thể kết nối tới máy chủ");
@@ -141,7 +165,7 @@ function handleEdit(record) {
   isEditOpen.value = true;
 }
 
-// ✅ Upload avatar tạm thời (base64)
+// ✅ Upload avatar tạm thởi (base64)
 function beforeUpload(file) {
   const reader = new FileReader();
   reader.onload = (e) => {
@@ -160,18 +184,28 @@ function beforeUpload(file) {
 async function handleUpdate() {
   try {
     const token = localStorage.getItem("access_token");
+    const newUpdatedAtLocal = moment().tz("Asia/Ho_Chi_Minh").format("HH:mm:ss DD/MM/YYYY");
     const payload = {
       _id: editUser.value.id,
       fullName: editUser.value.fullName,
       phone: editUser.value.phone,
       role: editUser.value.role,
+      createdAtLocalStr: editUser.value.createdAtLocalStr,
+      updatedAtLocalStr: newUpdatedAtLocal,
     };
 
-    const res = await axios.put("http://localhost:8080/api/v1/user", payload, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await api.put("/v1/user", payload);
 
     if (res.status === 200 && res.data?.data?.modifiedCount >= 1) {
+      // ✅ Cập nhật localStorage cho thởi gian Local
+      const localTimeMap = JSON.parse(localStorage.getItem("user_local_times") || "{}");
+      const exist = localTimeMap[editUser.value.id] || {};
+      localTimeMap[editUser.value.id] = {
+        createdAtLocalStr: exist.createdAtLocalStr || editUser.value.createdAtLocalStr,
+        updatedAtLocalStr: newUpdatedAtLocal,
+      };
+      localStorage.setItem("user_local_times", JSON.stringify(localTimeMap));
+
       message.success("Cập nhật người dùng thành công!");
       isEditOpen.value = false;
       fetchUsers();
@@ -194,9 +228,7 @@ function handleDelete(record) {
     async onOk() {
       try {
         const token = localStorage.getItem("access_token");
-        await axios.delete(`http://localhost:8080/api/v1/user/${record.id}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        await api.delete(`/v1/user/${record.id}`);
         message.success("Xóa người dùng thành công!");
         fetchUsers();
       } catch (error) {
@@ -209,7 +241,7 @@ function handleDelete(record) {
 
 // ✅ Mở trang vercel
 function goToVercel() {
-  window.open("https://phone-project-theta.vercel.app/", "_blank");
+  window.open("https://phone-project-9fpmbvzex-thinhs-projects-25c5d81e.vercel.app/", "_blank");
 }
 
 // ✅ Xuất file PDF toàn bộ danh sách (có ảnh, hỗ trợ tiếng Việt)
@@ -220,31 +252,104 @@ function exportPDF() {
   }
 
   const doc = new jsPDF();
-  doc.setFont("Roboto", "normal");
-  doc.setFontSize(18);
-  doc.text("Danh Sách Người Dùng", 70, 15);
+  
+  // Sử dụng font mặc định hỗ trợ tiếng Việt tốt hơn
+  doc.setFont("helvetica");
+  
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  let yPosition = 20;
 
-  let y = 30;
-  userData.value.forEach((u, index) => {
-    doc.setFontSize(12);
-    doc.text(`Họ tên: ${u.fullName}`, 20, y);
-    doc.text(`Email: ${u.email}`, 20, y + 8);
-    doc.text(`Số điện thoại: ${u.phone}`, 20, y + 16);
-    doc.text(`Vai trò: ${u.role}`, 20, y + 24);
-    doc.text(`Trạng thái: ${u.isActive}`, 20, y + 32);
+  // Hàm vẽ header
+  const drawHeader = () => {
+    doc.setFillColor(63, 81, 181);
+    doc.rect(0, 0, pageWidth, 40, "F");
+    
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(22);
+    doc.setFont("helvetica", "bold");
+    doc.text("DANH SACH NGUOI DUNG", pageWidth / 2, 25, { align: "center" });
+    
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "normal");
+    const exportDate = new Date().toLocaleString("vi-VN");
+    doc.text(`Ngay xuat: ${exportDate}`, pageWidth - 20, 35, { align: "right" });
+    
+    doc.setTextColor(0, 0, 0);
+    yPosition = 50;
+  };
 
-    if (u.avatar) {
-      try {
-        doc.addImage(u.avatar, "JPEG", 150, y, 30, 30);
-      } catch {
-        // tránh lỗi ảnh hỏng
+  // Hàm vẽ footer
+  const drawFooter = (pageNum, totalPages) => {
+    doc.setFontSize(10);
+    doc.setTextColor(128, 128, 128);
+    doc.text(
+      `Trang ${pageNum} / ${totalPages}`,
+      pageWidth / 2,
+      pageHeight - 10,
+      { align: "center" }
+    );
+    doc.setTextColor(0, 0, 0);
+  };
+
+  const itemsPerPage = Math.floor((pageHeight - 80) / 35);
+  const totalPages = Math.ceil(userData.value.length / itemsPerPage);
+
+  drawHeader();
+
+  // Chuẩn bị dữ liệu - loại bỏ dấu tiếng Việt
+  const tableData = userData.value.map((u, index) => {
+    return [
+      index + 1,
+      removeVietnameseTones(u.fullName) || "N/A",
+      u.email || "N/A",
+      u.phone || "N/A",
+      u.role || "USER",
+      removeVietnameseTones(u.isActive) || "N/A"
+    ];
+  });
+
+  doc.autoTable({
+    startY: yPosition,
+    head: [["STT", "Ho ten", "Email", "So dien thoai", "Vai tro", "Trang thai"]],
+    body: tableData,
+    theme: "striped",
+    headStyles: {
+      fillColor: [63, 81, 181],
+      textColor: 255,
+      fontStyle: "bold",
+      fontSize: 10,
+      halign: "center"
+    },
+    bodyStyles: {
+      fontSize: 9,
+      textColor: [50, 50, 50]
+    },
+    alternateRowStyles: {
+      fillColor: [245, 247, 250]
+    },
+    columnStyles: {
+      0: { cellWidth: 15, halign: "center" },
+      1: { cellWidth: 40 },
+      2: { cellWidth: 50 },
+      3: { cellWidth: 35 },
+      4: { cellWidth: 25, halign: "center" },
+      5: { cellWidth: 30, halign: "center" }
+    },
+    margin: { top: yPosition, left: 14, right: 14 },
+    styles: {
+      lineColor: [200, 200, 200],
+      lineWidth: 0.5,
+      font: "helvetica"
+    },
+    willDrawPage: function(data) {
+      if (data.pageNumber > 1) {
+        drawHeader();
       }
-    }
-
-    y += 45;
-    if (y > 270) {
-      doc.addPage();
-      y = 20;
+    },
+    didDrawPage: function(data) {
+      const pageNum = data.pageNumber;
+      drawFooter(pageNum, totalPages);
     }
   });
 
@@ -260,25 +365,96 @@ function exportUserPDF(record) {
   }
 
   const doc = new jsPDF();
-  doc.setFont("Roboto", "normal");
-  doc.setFontSize(18);
-  doc.text(`Thông Tin Người Dùng: ${record.fullName}`, 20, 20);
+  doc.setFont("helvetica");
+  
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
 
-  doc.setFontSize(12);
-  doc.text(`Email: ${record.email}`, 20, 30);
-  doc.text(`Số điện thoại: ${record.phone}`, 20, 40);
-  doc.text(`Vai trò: ${record.role}`, 20, 50);
-  doc.text(`Trạng thái: ${record.isActive}`, 20, 60);
+  doc.setFillColor(63, 81, 181);
+  doc.rect(0, 0, pageWidth, 50, "F");
 
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(20);
+  doc.setFont("helvetica", "bold");
+  // doc.text("THONG TIN NGUOI DUNG", pageWidth / 2, 30, { align: "center" });
+
+  doc.setFontSize(9);
+  doc.setFont("helvetica", "normal");
+  const exportDate = new Date().toLocaleString("vi-VN");
+  doc.text(`Ngay xuat: ${exportDate}`, pageWidth - 15, 45, { align: "right" });
+
+  doc.setTextColor(0, 0, 0);
+
+  const boxY = 70;
+  const boxWidth = pageWidth - 40;
+  const boxHeight = 120;
+
+  doc.setFillColor(250, 250, 250);
+  doc.rect(20, boxY, boxWidth, boxHeight, "F");
+
+  doc.setDrawColor(63, 81, 181);
+  doc.setLineWidth(1.5);
+  doc.rect(20, boxY, boxWidth, boxHeight);
+
+  let avatarY = boxY + 10;
   if (record.avatar) {
     try {
-      doc.addImage(record.avatar, "JPEG", 150, 20, 40, 40);
-    } catch {}
+      const avatarX = pageWidth - 60;
+      doc.setFillColor(255, 255, 255);
+      doc.rect(avatarX - 2, avatarY - 2, 44, 44, "F");
+      doc.setDrawColor(63, 81, 181);
+      doc.setLineWidth(2);
+      doc.rect(avatarX - 2, avatarY - 2, 44, 44);
+      doc.addImage(record.avatar, "JPEG", avatarX, avatarY, 40, 40, undefined, "FAST");
+    } catch {
+      // Nếu ảnh lỗi thì bỏ qua
+    }
   }
 
-  const fileName = record.fullName.replace(/\s+/g, "_").toLowerCase() || "user_info";
+  let infoY = boxY + 25;
+  doc.setFontSize(14);
+  doc.setFont("helvetica", "bold");
+  doc.setTextColor(63, 81, 181);
+  doc.text("Chi tiet thong tin", 30, infoY);
+
+  infoY += 15;
+  doc.setFontSize(11);
+  doc.setFont("helvetica", "normal");
+  doc.setTextColor(0, 0, 0);
+
+  const fields = [
+    { label: "Ho va ten", value: removeVietnameseTones(record.fullName) || "N/A" },
+    { label: "Email", value: record.email || "N/A" },
+    { label: "So dien thoai", value: record.phone || "N/A" },
+    { label: "Vai tro", value: record.role || "USER" },
+    { label: "Trang thai", value: removeVietnameseTones(record.isActive) || "N/A" }
+  ];
+
+  fields.forEach((field, index) => {
+    const currentY = infoY + (index * 15);
+    
+    doc.setFont("helvetica", "bold");
+    doc.setTextColor(100, 100, 100);
+    doc.text(`${field.label}:`, 30, currentY);
+    
+    doc.setFont("helvetica", "normal");
+    doc.setTextColor(50, 50, 50);
+    const labelWidth = doc.getTextWidth(`${field.label}:`);
+    doc.text(field.value, 30 + labelWidth + 5, currentY);
+  });
+
+  doc.setFontSize(9);
+  doc.setTextColor(150, 150, 150);
+  doc.text(
+    "Tai lieu nay duoc tao tu dong tu he thong quan ly",
+    pageWidth / 2,
+    pageHeight - 15,
+    { align: "center" }
+  );
+
+  const fileName = removeVietnameseTones(record.fullName).replace(/\s+/g, "_").toLowerCase() || "user_info";
   doc.save(`${fileName}.pdf`);
-  message.success(`Xuất PDF cho ${record.fullName} thành công!`);
+  message.success(`Xuat PDF cho ${record.fullName} thanh cong!`);
 }
 
 // ✅ Cấu hình bảng
@@ -287,6 +463,12 @@ const columns = [
   { title: "Họ tên", dataIndex: "fullName", key: "fullName" },
   { title: "Email", dataIndex: "email", key: "email" },
   { title: "Số điện thoại", dataIndex: "phone", key: "phone" },
+
+  // ✅ 2 cột giờ Việt Nam
+{ title: "Tạo lúc (Local)", dataIndex: "createdAtLocalStr", key: "createdAtLocalStr" },
+{ title: "Cập nhật (Local)", dataIndex: "updatedAtLocalStr", key: "updatedAtLocalStr" },
+
+
   {
     title: "Ảnh đại diện",
     key: "avatar",
@@ -335,6 +517,7 @@ const columns = [
       ]),
   },
 ];
+
 </script>
 
 <style scoped>
